@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <libusb.h>
@@ -109,6 +110,151 @@ send_usb_enc(struct libusb_device_handle *h, uint16_t code, FILE *fp) {
 		    LIBUSB_REQUEST_TYPE_VENDOR|LIBUSB_RECIPIENT_DEVICE,
 		    12, 0, code, buf_enc, nr, 30000);
 	}
+}
+
+/*
+ * Rockchip loader (boot_merger output, as used by 'rkdeveloptool db'):
+ * a header followed by tables of usb471, usb472 and flash entries.
+ * Some SoCs (e.g. RK3538/RK3539) need what boot_merger puts there: an
+ * "UsbHead" RKNS header plus 2 KiB padded dboot and DDR blobs as separate
+ * usb471 stages.
+ */
+#define LDR_HDR_SIZE	0x66	/* struct rk_boot_header, packed */
+#define LDR_ENTRY_SIZE	0x39	/* struct rk_boot_entry, packed */
+
+static uint32_t
+le32(const uint8_t *p) {
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static int
+send_blob(struct libusb_device_handle *h, uint16_t code, uint8_t *data,
+    size_t size, int enc) {
+	FILE *fp;
+
+	errno = 0;
+	if ((fp = fmemopen(data, size, "rb")) == NULL) {
+		warn("fmemopen");
+		return errno;
+	}
+	if (enc)
+		send_usb_enc(h, code, fp);
+	else
+		send_usb(h, code, fp);
+	fclose(fp);
+
+	return 0;
+}
+
+static int
+send_loader_entries(struct libusb_device_handle *h, uint16_t code,
+    uint8_t *ldr, size_t ldr_size, size_t num, size_t off, size_t esize,
+    int enc) {
+	size_t i, e, doff, dsize, delay, k;
+	char name[21];
+	int r;
+
+	for (i = 0; i < num; i++) {
+		e = off + i * esize;
+		if (esize < LDR_ENTRY_SIZE || e + LDR_ENTRY_SIZE > ldr_size) {
+			warnx("loader: bad entry table");
+			return EINVAL;
+		}
+		/* name: 20 UTF-16LE chars at offset 5, keep the ASCII part */
+		for (k = 0; k < 20; k++)
+			name[k] = ldr[e + 5 + k * 2];
+		name[20] = '\0';
+		doff = le32(ldr + e + 45);
+		dsize = le32(ldr + e + 49);
+		delay = le32(ldr + e + 53);
+		if (doff + dsize > ldr_size) {
+			warnx("loader: entry %s out of bounds", name);
+			return EINVAL;
+		}
+
+		printf("Download %s0x%x %s (%zu bytes)\n",
+		       enc ? "encrypted " : "", code, name, dsize);
+		if ((r = send_blob(h, code, ldr + doff, dsize, enc)) != 0)
+			return r;
+		printf("Done.\n");
+		if (delay)
+			usleep(delay * 1000);
+	}
+
+	return 0;
+}
+
+static int
+usbboot_loader(libusb_device *dev, char *loader, uint16_t pid) {
+	struct libusb_device_handle *dev_handle;
+	uint8_t *ldr = NULL;
+	long ldr_size;
+	FILE *fp;
+	int enc, r;
+
+	errno = 0;
+	if ((fp = fopen(loader, "rb")) == NULL) {
+		warn("fopen: %s", loader);
+		return errno;
+	}
+	fseek(fp, 0, SEEK_END);
+	ldr_size = ftell(fp);
+	rewind(fp);
+	if (ldr_size < LDR_HDR_SIZE || (ldr = malloc(ldr_size)) == NULL ||
+	    fread(ldr, 1, ldr_size, fp) != (size_t)ldr_size) {
+		warnx("loader: cannot read %s", loader);
+		fclose(fp);
+		free(ldr);
+		return EIO;
+	}
+	fclose(fp);
+
+	if (memcmp(ldr, "BOOT", 4) && memcmp(ldr, "LDR ", 4)) {
+		warnx("loader: %s is not a Rockchip loader", loader);
+		free(ldr);
+		return EINVAL;
+	}
+
+	if ((r = libusb_open(dev, &dev_handle)) != 0) {
+		warnx("libusb_open failed");
+		free(ldr);
+		return r;
+	}
+
+	libusb_set_auto_detach_kernel_driver(dev_handle, 1);
+
+	if ((r = libusb_claim_interface(dev_handle, 0)) != 0) {
+		warnx("libusb_claim_interface failed");
+		goto error1;
+	}
+
+	errno = 0;
+	if ((buf = malloc(BUF_SIZE)) == NULL ||
+	    (buf_enc = malloc(BUF_SIZE)) == NULL) {
+		warn("malloc");
+		r = errno;
+		goto error2;
+	}
+
+	/* rc4Flag (0x2c): non-zero means the entries are not RC4 encrypted */
+	enc = ldr[0x2c] == 0 && (pid & 0xff00) != 0x3500;
+
+	/* code471Num/Offset/Size at 0x19, code472 at 0x1f */
+	if ((r = send_loader_entries(dev_handle, 0x471, ldr, ldr_size,
+				     ldr[0x19], le32(ldr + 0x1a), ldr[0x1e],
+				     enc)) != 0)
+		goto error2;
+	r = send_loader_entries(dev_handle, 0x472, ldr, ldr_size,
+				ldr[0x1f], le32(ldr + 0x20), ldr[0x24], enc);
+
+error2:
+	free(buf_enc);
+	free(buf);
+error1:
+	libusb_close(dev_handle);
+	free(ldr);
+
+	return r;
 }
 
 static int
@@ -221,7 +367,7 @@ main(int argc, char *argv[]) {
 	}
 
 	argc -= optind;
-	if ((argc != 0 && argc != 2) ||
+	if ((argc != 0 && argc != 1 && argc != 2) ||
 	    (argc != 0 && o_list == 1) ||
 	    (argc == 0 && o_list == 0))
 		goto usage;
@@ -247,12 +393,18 @@ main(int argc, char *argv[]) {
 			       dev_desc.idProduct);
 		} else if (o_pid == 0 && o_num == j) {
 			printf("Boot #%d\n", o_num);
-			r = usbboot(dev_list[i], argv[0], argv[1],
+			r = argc == 1 ?
+			    usbboot_loader(dev_list[i], argv[0],
+					   dev_desc.idProduct) :
+			    usbboot(dev_list[i], argv[0], argv[1],
 				    dev_desc.idProduct);
 			break;
 		} else if (o_pid == dev_desc.idProduct) {
 			printf("Boot PID 0x%04x\n", dev_desc.idProduct);
-			r = usbboot(dev_list[i], argv[0], argv[1],
+			r = argc == 1 ?
+			    usbboot_loader(dev_list[i], argv[0],
+					   dev_desc.idProduct) :
+			    usbboot(dev_list[i], argv[0], argv[1],
 				    dev_desc.idProduct);
 			break;
 		}
@@ -275,6 +427,10 @@ usage:
 	fprintf(stderr, "%s [-n num|-p pid] tpl.bin spl.bin\n", argv[0]);
 	fprintf(stderr, "  Boot the first (or specified) device in "
 			"MASKROM mode\n");
+	fprintf(stderr, "%s [-n num|-p pid] loader.bin\n", argv[0]);
+	fprintf(stderr, "  Boot from a Rockchip loader (boot_merger output, "
+			"as for 'rkdeveloptool db'):\n"
+			"  sends its usb471 and usb472 entries\n");
 	fprintf(stderr, "  -n num\tBoot num-th device\n");
 	fprintf(stderr, "  -p pid\tBoot first device with pid\n");
 
