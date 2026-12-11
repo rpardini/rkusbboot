@@ -28,7 +28,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 
 #include <libusb.h>
@@ -112,42 +111,11 @@ send_usb_enc(struct libusb_device_handle *h, uint16_t code, FILE *fp) {
 	}
 }
 
-/*
- * Delay between two usb471 stages. Some SoCs (e.g. RK3538/RK3539) need a
- * Rockchip "dboot" pre-loader as the first usb471 stage, which then takes
- * the DDR init blob as a second usb471 stage, like the CODE471_OPTION list
- * with NUM=2 in rkbin RKBOOT/RK3538MINIALL.ini.
- */
-#define TPL_DELAY_US	100000
-
-static int
-send_file(struct libusb_device_handle *h, uint16_t code, const char *name,
-    int enc) {
-	FILE *fp;
-
-	errno = 0;
-	if ((fp = fopen(name, "rb")) == NULL) {
-		warn("fopen: %s", name);
-		return errno;
-	}
-
-	printf("Download %s%s\n", enc ? "encrypted " : "", name);
-	if (enc)
-		send_usb_enc(h, code, fp);
-	else
-		send_usb(h, code, fp);
-	printf("Done.\n");
-
-	fclose(fp);
-
-	return 0;
-}
-
 static int
 usbboot(libusb_device *dev, char *tpl, char *spl, uint16_t pid) {
 	struct libusb_device_handle *dev_handle;
-	char *tpls, *name, *next;
-	int enc, r;
+	FILE *f_tpl, *f_spl;
+	int r;
 
 	if ((r = libusb_open(dev, &dev_handle)) != 0) {
 		warnx("libusb_open failed");
@@ -162,48 +130,59 @@ usbboot(libusb_device *dev, char *tpl, char *spl, uint16_t pid) {
 	}
 
 	errno = 0;
-	if ((tpls = strdup(tpl)) == NULL) {
-		warn("strdup: tpl");
+	if ((f_tpl = fopen(tpl, "rb")) == NULL) {
+		warn("fopen: %s", tpl);
 		r = errno;
 		goto error1;
+	}
+
+	errno = 0;
+	if ((f_spl = fopen(spl, "rb")) == NULL) {
+		warn("fopen: %s", spl);
+		r = errno;
+		goto error2;
 	}
 
 	errno = 0;
 	if ((buf = malloc(BUF_SIZE)) == NULL) {
 		warn("malloc: buf");
 		r = errno;
-		goto error2;
+		goto error3;
 	}
 
-	enc = (pid & 0xff00) != 0x3500;
-	if (enc) {
+	if ((pid & 0xff00) != 0x3500) {
 		errno = 0;
 		if ((buf_enc = malloc(BUF_SIZE)) == NULL) {
 			warn("malloc: buf_enc");
 			r = errno;
-			goto error3;
-		}
-	}
-
-	/* tpl may be a comma-separated list of usb471 stages, in order */
-	for (name = tpls; name != NULL; name = next) {
-		if ((next = strchr(name, ',')) != NULL)
-			*next++ = '\0';
-		if ((r = send_file(dev_handle, 0x471, name, enc)) != 0)
 			goto error4;
-		if (next != NULL)
-			usleep(TPL_DELAY_US);
-	}
+		}
 
-	r = send_file(dev_handle, 0x472, spl, enc);
+		printf("Download encrypted %s\n", tpl);
+		send_usb_enc(dev_handle, 0x471, f_tpl);
+		printf("Done.\n");
+
+		printf("Download encrypted %s\n", spl);
+		send_usb_enc(dev_handle, 0x472, f_spl);
+		printf("Done.\n");
+
+		free(buf_enc);
+	} else {
+		printf("Download %s\n", tpl);
+		send_usb(dev_handle, 0x471, f_tpl);
+		printf("Done.\n");
+
+		printf("Download %s\n", spl);
+		send_usb(dev_handle, 0x472, f_spl);
+		printf("Done.\n");
+	}
 
 error4:
-	if (enc)
-		free(buf_enc);
-error3:
 	free(buf);
+error3:
+	fclose(f_spl);
 error2:
-	free(tpls);
+	fclose(f_tpl);
 error1:
 	libusb_close(dev_handle);
 
@@ -293,12 +272,9 @@ usage:
 	fprintf(stderr, "Usage:\n");
 	fprintf(stderr, "%s -l\n", argv[0]);
 	fprintf(stderr, "  List the Rockchip devices in MASKROM mode\n");
-	fprintf(stderr, "%s [-n num|-p pid] tpl.bin[,tpl2.bin...] spl.bin\n",
-		argv[0]);
+	fprintf(stderr, "%s [-n num|-p pid] tpl.bin spl.bin\n", argv[0]);
 	fprintf(stderr, "  Boot the first (or specified) device in "
 			"MASKROM mode\n");
-	fprintf(stderr, "  Several usb471 stages (e.g. dboot.bin,ddr.bin) "
-			"are sent in order\n");
 	fprintf(stderr, "  -n num\tBoot num-th device\n");
 	fprintf(stderr, "  -p pid\tBoot first device with pid\n");
 
